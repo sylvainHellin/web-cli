@@ -36,10 +36,18 @@ enum Commands {
         raw: bool,
     },
 
-    /// Search the web and return a ranked list of links (Brave -> Exa)
+    /// Search the web and return a ranked list of links (Parallel -> Brave -> Exa)
     Search {
-        /// Search query
+        /// Search query: short keywords (3-6 words) work best on Parallel
         query: String,
+
+        /// Natural-language goal of the search, with context (Parallel only)
+        #[arg(long)]
+        objective: Option<String>,
+
+        /// Extra keyword query for another angle or alias, repeatable (Parallel only)
+        #[arg(long = "query", value_name = "QUERY")]
+        queries: Vec<String>,
 
         /// Number of results
         #[arg(long, short)]
@@ -53,7 +61,8 @@ enum Commands {
         #[arg(long)]
         recency: Option<String>,
 
-        /// Force one provider: brave, exa or firecrawl (default: brave -> exa).
+        /// Force one provider: parallel, brave, exa or firecrawl
+        /// (default: parallel -> brave -> exa, each when its key is set).
         /// firecrawl is opt-in only (paid per result).
         #[arg(long)]
         provider: Option<String>,
@@ -105,6 +114,8 @@ fn main() {
         Commands::Fetch { url, raw } => commands::fetch::run(&url, raw, json),
         Commands::Search {
             query,
+            objective,
+            queries,
             n,
             site,
             recency,
@@ -112,6 +123,8 @@ fn main() {
             max_snippet,
         } => commands::search::run(
             &query,
+            &queries,
+            objective.as_deref(),
             n,
             site.as_deref(),
             recency.as_deref(),

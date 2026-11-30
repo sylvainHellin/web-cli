@@ -19,6 +19,8 @@ pub struct Config {
     pub perplexity_api_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jina_api_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallel_api_key: Option<String>,
 
     #[serde(default)]
     pub defaults: Defaults,
@@ -113,33 +115,52 @@ impl Config {
             Config::default()
         };
 
-        // Env vars take precedence over file values.
-        if let Ok(v) = std::env::var("EXA_API_KEY") {
-            if !v.is_empty() {
-                cfg.exa_api_key = Some(v);
-            }
-        }
-        if let Ok(v) = std::env::var("FIRECRAWL_API_KEY") {
-            if !v.is_empty() {
-                cfg.firecrawl_api_key = Some(v);
-            }
-        }
-        if let Ok(v) = std::env::var("BRAVE_API_KEY") {
-            if !v.is_empty() {
-                cfg.brave_api_key = Some(v);
-            }
-        }
-        if let Ok(v) = std::env::var("PERPLEXITY_API_KEY") {
-            if !v.is_empty() {
-                cfg.perplexity_api_key = Some(v);
-            }
-        }
-        if let Ok(v) = std::env::var("JINA_API_KEY") {
-            if !v.is_empty() {
-                cfg.jina_api_key = Some(v);
-            }
-        }
-
+        cfg.apply_env(|name| std::env::var(name).ok());
         Ok(cfg)
+    }
+
+    /// Env vars take precedence over file values; an empty value is ignored.
+    /// `var` reads one variable, so tests can pass a fake environment.
+    fn apply_env(&mut self, var: impl Fn(&str) -> Option<String>) {
+        for (name, slot) in [
+            ("EXA_API_KEY", &mut self.exa_api_key),
+            ("FIRECRAWL_API_KEY", &mut self.firecrawl_api_key),
+            ("BRAVE_API_KEY", &mut self.brave_api_key),
+            ("PERPLEXITY_API_KEY", &mut self.perplexity_api_key),
+            ("JINA_API_KEY", &mut self.jina_api_key),
+            ("PARALLEL_API_KEY", &mut self.parallel_api_key),
+        ] {
+            if let Some(v) = var(name).filter(|v| !v.is_empty()) {
+                *slot = Some(v);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parallel_key_reads_from_file() {
+        let cfg: Config = serde_json::from_str(r#"{"parallelApiKey": "file-key"}"#).unwrap();
+        assert_eq!(cfg.parallel_api_key.as_deref(), Some("file-key"));
+    }
+
+    #[test]
+    fn parallel_env_overrides_file_and_empty_env_does_not() {
+        let mut cfg: Config = serde_json::from_str(r#"{"parallelApiKey": "file-key"}"#).unwrap();
+        cfg.apply_env(|name| (name == "PARALLEL_API_KEY").then(String::new));
+        assert_eq!(cfg.parallel_api_key.as_deref(), Some("file-key"));
+        cfg.apply_env(|name| (name == "PARALLEL_API_KEY").then(|| "env-key".to_string()));
+        assert_eq!(cfg.parallel_api_key.as_deref(), Some("env-key"));
+    }
+
+    #[test]
+    fn other_env_keys_still_override() {
+        let mut cfg = Config::default();
+        cfg.apply_env(|name| (name == "EXA_API_KEY").then(|| "exa".to_string()));
+        assert_eq!(cfg.exa_api_key.as_deref(), Some("exa"));
+        assert_eq!(cfg.parallel_api_key, None);
     }
 }

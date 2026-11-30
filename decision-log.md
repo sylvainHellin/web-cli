@@ -23,3 +23,9 @@ Why: `web fetch` of the OGC iDays agenda (`#/agenda?day=1`, Zoho Backstage) sile
 Rejected: failing the command (the base page is sometimes what the caller wants); stripping the fragment silently (the current behaviour).
 Source: chat with Sylvain, 2026-11-11.
 Status: accepted
+
+## 2026-11-30 - Parallel is the default provider for search and fetch
+Why: in Sylvain's comparison Parallel's Search API matched the quality of Amp's built-in search, which runs on it, at 5 USD per 1000 basic searches and 1 USD per 1000 extracted pages, inside Parallel's 5 USD monthly free allowance at about 550 searches and 1270 fetches a month.
+Rejected: keeping Brave first (lower result quality for agent queries); dropping Exa and Brave (Exa stays for German local queries, euro prices and papers, Brave as the fallback).
+Source: chat with Sylvain, 2026-11-30.
+Status: accepted

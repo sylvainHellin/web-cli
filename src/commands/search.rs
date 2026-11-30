@@ -16,11 +16,17 @@ struct SearchResult {
 
 /// Search the web for a ranked list of links.
 ///
-/// Default provider: Brave, with Exa as the fallback when no Brave key is
-/// configured or Brave fails. Firecrawl is opt-in only (`--provider firecrawl`):
-/// it bills 2 credits per 10 results, so it stays out of the default path.
+/// Default order: Parallel, then Brave, then Exa, each tried when its key is
+/// configured and the one before it failed or found nothing. Without a
+/// Parallel key that is the older Brave then Exa order. `objective` and the
+/// extra `queries` only reach Parallel; the others search on `query` alone.
+/// Firecrawl is opt-in only (`--provider firecrawl`): it bills 2 credits per
+/// 10 results, so it stays out of the default path.
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     query: &str,
+    queries: &[String],
+    objective: Option<&str>,
     n: Option<usize>,
     site: Option<&str>,
     recency: Option<&str>,
@@ -30,9 +36,21 @@ pub fn run(
 ) -> Result<()> {
     let cfg = Config::load()?;
     let count = n.unwrap_or(cfg.defaults.search_results);
+    let all_queries: Vec<&str> = std::iter::once(query)
+        .chain(queries.iter().map(String::as_str))
+        .collect();
 
     // Explicit provider: use it and only it, so a comparison run is honest.
     match provider {
+        Some("parallel") => {
+            let key = cfg
+                .parallel_api_key
+                .as_deref()
+                .context("Parallel not configured. Add parallelApiKey to the config.")?;
+            let results = parallel_search(&all_queries, objective, count, site, recency, key)
+                .context("Parallel search failed")?;
+            return emit(query, "parallel", &results, max_snippet, json);
+        }
         Some("firecrawl") => {
             let key = cfg
                 .firecrawl_api_key
@@ -61,36 +79,33 @@ pub fn run(
             return emit(query, "brave", &results, max_snippet, json);
         }
         Some(other) => {
-            bail!("Unknown search provider '{other}' (expected brave, exa or firecrawl)")
+            bail!("Unknown search provider '{other}' (expected parallel, brave, exa or firecrawl)")
         }
         None => {}
     }
 
-    // Default: Brave, then Exa.
-    let mut brave_error: Option<String> = None;
-    if let Some(key) = cfg.brave_api_key.as_deref() {
-        match brave_search(query, count, site, recency, key) {
-            Ok(results) if !results.is_empty() => {
-                return emit(query, "brave", &results, max_snippet, json);
+    // Default: each configured provider in turn; the last one's answer stands,
+    // even when empty, and its error is the command's error.
+    let order = search_order(&cfg);
+    for (i, &(name, key)) in order.iter().enumerate() {
+        let attempt = match name {
+            "parallel" => parallel_search(&all_queries, objective, count, site, recency, key),
+            "brave" => brave_search(query, count, site, recency, key),
+            _ => exa_search(query, count, site, recency, key),
+        };
+        let next = order.get(i + 1).map(|&(n, _)| label(n));
+        match (attempt, next) {
+            (Ok(results), Some(next)) if results.is_empty() => {
+                eprintln!("[web search] {} returned no results, trying {next}...", label(name))
             }
-            Ok(_) => eprintln!("[web search] Brave returned no results, trying Exa..."),
-            Err(e) => {
-                eprintln!("[web search] Brave failed ({e}), trying Exa...");
-                brave_error = Some(e.to_string());
+            (Ok(results), _) => return emit(query, name, &results, max_snippet, json),
+            (Err(e), Some(next)) => {
+                eprintln!("[web search] {} failed ({e}), trying {next}...", label(name))
             }
+            (Err(e), None) => return Err(e).context(format!("{} search failed", label(name))),
         }
     }
-
-    if let Some(key) = cfg.exa_api_key.as_deref() {
-        let results = exa_search(query, count, site, recency, key)
-            .context("Exa search failed")?;
-        return emit(query, "exa", &results, max_snippet, json);
-    }
-
-    match brave_error {
-        Some(e) => bail!("Brave search failed ({e}) and no exaApiKey is configured as fallback."),
-        None => bail!("No search provider configured. Add braveApiKey (or exaApiKey) to the config."),
-    }
+    bail!("No search provider configured. Add parallelApiKey, braveApiKey or exaApiKey to the config.")
 }
 
 /// Brave /web/search: GET, the default provider. Billed at 5 USD per 1000
@@ -238,19 +253,9 @@ fn exa_search(
     if let Some(s) = site {
         payload["includeDomains"] = json!([s]);
     }
-    if let Some(r) = recency {
-        // Translate recency to a startPublishedDate (approximate, UTC days back).
-        if let Some(days) = match r {
-            "day" => Some(1i64),
-            "week" => Some(7),
-            "month" => Some(30),
-            "year" => Some(365),
-            _ => None,
-        } {
-            if let Some(date) = days_ago_iso(days) {
-                payload["startPublishedDate"] = json!(date);
-            }
-        }
+    // Translate recency to a startPublishedDate (approximate, UTC days back).
+    if let Some(date) = recency.and_then(recency_days).and_then(days_ago_iso) {
+        payload["startPublishedDate"] = json!(date);
     }
 
     let resp = client
@@ -375,6 +380,17 @@ fn truncate_chars(s: &str, max: usize) -> String {
     out
 }
 
+/// Days back for a `--recency` word; other values (raw provider codes) map to none.
+fn recency_days(recency: &str) -> Option<i64> {
+    match recency {
+        "day" => Some(1),
+        "week" => Some(7),
+        "month" => Some(30),
+        "year" => Some(365),
+        _ => None,
+    }
+}
+
 /// Compute an ISO 8601 (UTC, date-only) string `days` before now, without
 /// pulling in a date crate. Returns None on arithmetic failure.
 fn days_ago_iso(days: i64) -> Option<String> {
@@ -402,4 +418,227 @@ fn civil_date_from_unix(secs: i64) -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if m <= 2 { y + 1 } else { y };
     format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// Default order: Parallel, then Brave, then Exa, each only when its key is
+/// set. Without a Parallel key this is the older Brave then Exa order.
+fn search_order(cfg: &Config) -> Vec<(&'static str, &str)> {
+    [
+        ("parallel", &cfg.parallel_api_key),
+        ("brave", &cfg.brave_api_key),
+        ("exa", &cfg.exa_api_key),
+    ]
+    .into_iter()
+    .filter_map(|(name, key)| key.as_deref().map(|k| (name, k)))
+    .collect()
+}
+
+fn label(provider: &str) -> &str {
+    match provider {
+        "parallel" => "Parallel",
+        "brave" => "Brave",
+        "exa" => "Exa",
+        other => other,
+    }
+}
+
+/// Parallel /v1/search: POST with keyword queries, an optional objective, and
+/// excerpts per result. Basic mode bills 5 USD per 1000 requests for up to 10
+/// results, plus 1 USD per 1000 results beyond 10.
+fn parallel_search(
+    queries: &[&str],
+    objective: Option<&str>,
+    count: usize,
+    site: Option<&str>,
+    recency: Option<&str>,
+    api_key: &str,
+) -> Result<Vec<SearchResult>> {
+    let client = http::client(30)?;
+    let after_date = recency.and_then(recency_days).and_then(days_ago_iso);
+    let payload = parallel_search_payload(queries, objective, count, site, after_date.as_deref());
+    let resp = client
+        .post("https://api.parallel.ai/v1/search")
+        .header("x-api-key", api_key)
+        .json(&payload)
+        .send()
+        .context("Parallel request failed")?;
+    let status = resp.status();
+    let body: serde_json::Value = resp.json().context("Failed to parse Parallel response")?;
+    if !status.is_success() {
+        bail!("Parallel returned status {status}: {body}");
+    }
+    // A warning flags a request the API changed, such as queries past the fifth dropped.
+    for w in body["warnings"].as_array().into_iter().flatten() {
+        eprintln!("[web search] Parallel warning: {}", w["message"].as_str().unwrap_or(""));
+    }
+    Ok(parse_parallel_search(&body))
+}
+
+/// Parallel /v1/search request body. `max_results`, the domain and the date
+/// filter must sit inside `advanced_settings`: at the top level they are a 422.
+fn parallel_search_payload(
+    queries: &[&str],
+    objective: Option<&str>,
+    count: usize,
+    site: Option<&str>,
+    after_date: Option<&str>,
+) -> serde_json::Value {
+    let mut body = json!({
+        "search_queries": queries,
+        "mode": "basic",
+        "advanced_settings": { "max_results": count },
+    });
+    if let Some(o) = objective {
+        body["objective"] = json!(o);
+    }
+    let mut policy = serde_json::Map::new();
+    if let Some(s) = site {
+        policy.insert("include_domains".into(), json!([s]));
+    }
+    if let Some(d) = after_date {
+        policy.insert("after_date".into(), json!(d));
+    }
+    if !policy.is_empty() {
+        body["advanced_settings"]["source_policy"] = policy.into();
+    }
+    body
+}
+
+/// Parallel /v1/search response to results: every excerpt of a result, on one
+/// line, makes its snippet.
+/// Response: { search_id, results: [ { url, title, publish_date, excerpts: [..] } ], ... }
+fn parse_parallel_search(body: &serde_json::Value) -> Vec<SearchResult> {
+    let arr = body["results"].as_array().cloned().unwrap_or_default();
+    arr.iter()
+        .map(|r| {
+            let excerpts: Vec<String> = r["excerpts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|e| e.as_str())
+                .map(|e| e.split_whitespace().collect::<Vec<_>>().join(" "))
+                .filter(|e| !e.is_empty())
+                .collect();
+            SearchResult {
+                title: r["title"].as_str().unwrap_or("").to_string(),
+                url: r["url"].as_str().unwrap_or("").to_string(),
+                snippet: excerpts.join(" ... "),
+                age: r["publish_date"].as_str().map(str::to_string),
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg(parallel: bool, brave: bool, exa: bool) -> Config {
+        Config {
+            parallel_api_key: parallel.then(|| "p".to_string()),
+            brave_api_key: brave.then(|| "b".to_string()),
+            exa_api_key: exa.then(|| "e".to_string()),
+            ..Config::default()
+        }
+    }
+
+    fn names(cfg: &Config) -> Vec<&'static str> {
+        search_order(cfg).into_iter().map(|(name, _)| name).collect()
+    }
+
+    #[test]
+    fn order_without_parallel_key_is_brave_then_exa() {
+        assert_eq!(names(&cfg(false, true, true)), ["brave", "exa"]);
+        assert_eq!(names(&cfg(false, false, true)), ["exa"]);
+        assert_eq!(names(&cfg(false, true, false)), ["brave"]);
+        assert!(names(&cfg(false, false, false)).is_empty());
+    }
+
+    #[test]
+    fn order_with_parallel_key_puts_parallel_first() {
+        assert_eq!(names(&cfg(true, true, true)), ["parallel", "brave", "exa"]);
+        assert_eq!(names(&cfg(true, false, false)), ["parallel"]);
+        assert_eq!(search_order(&cfg(true, false, false))[0].1, "p");
+    }
+
+    #[test]
+    fn parallel_payload_is_basic_mode_with_objective_and_queries() {
+        let body = parallel_search_payload(
+            &["rust clap derive", "clap subcommand tutorial"],
+            Some("Learn how to define subcommands with clap's derive API."),
+            8,
+            None,
+            None,
+        );
+        assert_eq!(
+            body,
+            json!({
+                "search_queries": ["rust clap derive", "clap subcommand tutorial"],
+                "objective": "Learn how to define subcommands with clap's derive API.",
+                "mode": "basic",
+                "advanced_settings": { "max_results": 8 },
+            })
+        );
+    }
+
+    #[test]
+    fn parallel_payload_without_objective_omits_it_and_scopes_site_and_date() {
+        let body = parallel_search_payload(
+            &["tum loc events"],
+            None,
+            5,
+            Some("tum.de"),
+            Some("2026-11-23"),
+        );
+        assert_eq!(
+            body,
+            json!({
+                "search_queries": ["tum loc events"],
+                "mode": "basic",
+                "advanced_settings": {
+                    "max_results": 5,
+                    "source_policy": {
+                        "include_domains": ["tum.de"],
+                        "after_date": "2026-11-23",
+                    },
+                },
+            })
+        );
+    }
+
+    /// Shape from the /v1/search OpenAPI example (docs.parallel.ai).
+    const SEARCH_FIXTURE: &str = r#"{
+        "search_id": "search_fcb2b4f3c75e418687bccaa1a8381331",
+        "results": [
+            {
+                "url": "https://www.example.com",
+                "title": "Sample webpage title",
+                "publish_date": "2024-01-15",
+                "excerpts": ["Sample excerpt 1", "Sample\n\nexcerpt   2"]
+            },
+            {
+                "url": "https://www.example.org/no-title",
+                "title": null,
+                "publish_date": null,
+                "excerpts": []
+            }
+        ],
+        "warnings": null,
+        "usage": [{"name": "sku_search", "count": 1}],
+        "session_id": "session_fcb2b4f3c75e418687bccaa1a8381331"
+    }"#;
+
+    #[test]
+    fn parses_parallel_results_with_joined_excerpts() {
+        let body: serde_json::Value = serde_json::from_str(SEARCH_FIXTURE).unwrap();
+        let results = parse_parallel_search(&body);
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].title, "Sample webpage title");
+        assert_eq!(results[0].url, "https://www.example.com");
+        assert_eq!(results[0].snippet, "Sample excerpt 1 ... Sample excerpt 2");
+        assert_eq!(results[0].age.as_deref(), Some("2024-01-15"));
+        assert_eq!(results[1].title, "");
+        assert_eq!(results[1].snippet, "");
+        assert_eq!(results[1].age, None);
+    }
 }
