@@ -15,8 +15,8 @@ cargo install --path .   # installs `web` to ~/.cargo/bin
 
 | Command | What it does | Providers (primary -> fallback) |
 | ------- | ------------ | ------------------------------- |
-| `web fetch <url>` | URL to clean markdown | Jina Reader -> Exa contents -> raw GET |
-| `web search <query>` | Ranked list of links | Brave -> Exa (Firecrawl opt-in) |
+| `web fetch <url>` | URL to clean markdown | Parallel extract -> Jina Reader -> Exa contents -> raw GET |
+| `web search <query>` | Ranked list of links | Parallel -> Brave -> Exa (Firecrawl opt-in) |
 | `web answer <query>` | Sourced answer + citations | Exa `/answer` -> Perplexity Sonar |
 | `web crawl <url>` | Crawl a site to markdown | Firecrawl v2 |
 | `web crawl <url> --map` | List discovered URLs | Firecrawl v2 |
@@ -26,8 +26,28 @@ cargo install --path .   # installs `web` to ~/.cargo/bin
 
 ### Fetch chain
 
-`web fetch` runs Jina Reader first, then Exa `/contents`, then a plain GET for
-static pages that neither reader handles. A `jinaApiKey` raises Jina's limit from
+`web fetch` runs Parallel `/v1/extract` first when a `parallelApiKey` is set, then
+Jina Reader, then Exa `/contents`, then a plain GET for static pages that no reader
+handles. Without the key the chain starts at Jina.
+
+Parallel bills 1 USD per 1000 URLs and returns the full page as markdown, followed
+by a `## Links on the page` section with the page links its text does not already
+carry. It reads the live page unless its cached copy is under 10 minutes old
+(`max_age_seconds: 600`, the API's minimum), for the same reason Jina's cache is
+bypassed. Any Parallel error, including a page it could not read, falls through to
+Jina.
+
+`--objective "<goal>"` asks Parallel for only the excerpts relevant to that goal
+instead of the whole page, which keeps a long page out of the agent's context:
+
+```bash
+web fetch https://example.com/fees --objective "Find the 2027 registration fee and deadline"
+```
+
+The rest of the chain ignores `--objective` and returns the whole page; without a
+Parallel key the command says so on stderr.
+
+A `jinaApiKey` raises Jina's limit from
 20 requests a minute to 500 against a free allowance of 10 million tokens; without
 one the command still works and says on stderr that it is on the keyless path. Exa
 `/contents` bills about 1 USD per 1000 pages.
@@ -86,16 +106,39 @@ With `--json` the same case returns metadata and no `content` key:
 `doc parse <path>` turns the saved file into markdown.
 The raw GET reads at most 100 MB and fails above that; download larger files with
 `curl`.
-`fetchBackbone` picks the head of the chain, `"jina"` (default) or `"exa"`.
+`fetchBackbone` picks which of Jina and Exa comes first after Parallel, `"jina"`
+(default) or `"exa"`.
 
 ### Search providers
 
-`web search` runs on Brave and falls back to Exa when no Brave key is configured or
-when Brave fails. Brave bills 5 USD per 1000 requests on its prepaid Search plan
-and gives 5 USD of free credits a month, so roughly 1000 free searches; a card is
-required since the standalone free tier was retired in February 2026.
-`--provider brave|exa|firecrawl` pins one provider explicitly, which is also how
-they get compared head to head.
+`web search` runs on Parallel when a `parallelApiKey` is set, then Brave, then Exa:
+each provider with a key is tried in turn when the one before it fails or finds
+nothing. Without a Parallel key the order is Brave, then Exa.
+
+Parallel Search runs in `basic` mode at 5 USD per 1000 requests for up to 10
+results (1 USD per 1000 results beyond that), and Parallel's 5 USD of free usage a
+month covers it together with the fetches at agent volume. It takes short keyword
+queries plus an optional natural-language objective and answers with excerpts from
+each page, which become the result snippets:
+
+```bash
+web search "Parallel extract API pricing" \
+  --query "parallel.ai extract cost" \
+  --objective "Find the current per-URL price of Parallel's Extract API"
+```
+
+The positional query is the first keyword query; `--query` adds another angle or
+alias (repeatable, at most five in all), and `--objective` describes what the search
+is for; Parallel advises against repeating the same text in the objective and a
+query. Brave and Exa search on the positional query alone and ignore the other two
+flags.
+
+Exa stays the better pick for German local queries, euro prices and papers; Brave
+bills 5 USD per 1000 requests on its prepaid Search plan with 5 USD of free credits
+a month, and a card is required since the standalone free tier was retired in
+February 2026.
+`--provider parallel|brave|exa|firecrawl` pins one provider explicitly, which is
+also how they get compared head to head.
 
 Firecrawl is deliberately opt-in: it bills 2 credits per 10 results against a free
 tier of roughly 1000 credits a month and 5 requests a minute, so it is a considered
@@ -127,11 +170,13 @@ polls the async job until it completes, then concatenates the markdown.
 ## Config
 
 `~/.config/web-cli/config.json`, camelCase keys, mode 600. The matching
-upper-snake-case environment variables (`EXA_API_KEY`, `FIRECRAWL_API_KEY`,
-`BRAVE_API_KEY`, `PERPLEXITY_API_KEY`, `JINA_API_KEY`) override the file values.
+upper-snake-case environment variables (`PARALLEL_API_KEY`, `EXA_API_KEY`,
+`FIRECRAWL_API_KEY`, `BRAVE_API_KEY`, `PERPLEXITY_API_KEY`, `JINA_API_KEY`) override
+the file values.
 
 ```json
 {
+  "parallelApiKey": "...",
   "exaApiKey": "...",
   "firecrawlApiKey": "...",
   "braveApiKey": "...",
@@ -148,9 +193,10 @@ upper-snake-case environment variables (`EXA_API_KEY`, `FIRECRAWL_API_KEY`,
 }
 ```
 
-`fetch` works with no key at all on Jina's keyless path. `search` needs `braveApiKey`
-or `exaApiKey`, `crawl` needs `firecrawlApiKey`, and `answer` needs `exaApiKey` or
-`perplexityApiKey`.
+`fetch` works with no key at all on Jina's keyless path, and `parallelApiKey` puts
+Parallel in front of it. `search` needs `parallelApiKey`, `braveApiKey` or
+`exaApiKey`, `crawl` needs `firecrawlApiKey`, and `answer` needs `exaApiKey` or
+`perplexityApiKey`. The Parallel key comes from <https://platform.parallel.ai>.
 
 ## Design notes
 
