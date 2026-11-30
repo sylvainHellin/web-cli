@@ -91,6 +91,33 @@ enum Commands {
         lang: Option<String>,
     },
 
+    /// Deep research on Parallel's Task API: a brief in, a cited markdown
+    /// report out. Runs take minutes; progress goes to stderr.
+    Research {
+        /// Research brief (else --file, else piped stdin); keep it under 15000 chars
+        #[arg(conflicts_with = "file")]
+        brief: Option<String>,
+
+        /// Read the brief from this file
+        #[arg(long, value_name = "PATH")]
+        file: Option<std::path::PathBuf>,
+
+        /// Parallel processor, USD per run: lite 0.005, base 0.01, core 0.025,
+        /// core2x 0.05, pro 0.10, ultra 0.30, ultra2x 0.60, ultra4x 1.20,
+        /// ultra8x 2.40 (docs.parallel.ai/getting-started/pricing). pro is
+        /// Parallel's entry tier for deep research.
+        #[arg(long, default_value = "pro")]
+        processor: String,
+
+        /// Start the run, print its ID and exit; fetch it with --result
+        #[arg(long)]
+        no_wait: bool,
+
+        /// Wait for and print the report of an earlier run instead of starting one
+        #[arg(long, value_name = "RUN_ID", conflicts_with_all = ["brief", "file", "no_wait"])]
+        result: Option<String>,
+    },
+
     /// Crawl a site to markdown (Firecrawl v2).
     /// --map lists discovered URLs, --depth limits crawl depth.
     Crawl {
@@ -146,6 +173,20 @@ fn main() {
             provider,
             lang,
         } => commands::answer::run(&query, provider.as_deref(), lang.as_deref(), json),
+        Commands::Research {
+            brief,
+            file,
+            processor,
+            no_wait,
+            result,
+        } => commands::research::run(
+            brief.as_deref(),
+            file.as_deref(),
+            &processor,
+            no_wait,
+            result.as_deref(),
+            json,
+        ),
         Commands::Crawl {
             url,
             map,

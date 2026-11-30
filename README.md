@@ -18,6 +18,7 @@ cargo install --path .   # installs `web` to ~/.cargo/bin
 | `web fetch <url>` | URL to clean markdown | Parallel extract -> Jina Reader -> Exa contents -> raw GET |
 | `web search <query>` | Ranked list of links | Parallel -> Brave -> Exa (Firecrawl opt-in) |
 | `web answer <query>` | Sourced answer + citations | Exa `/answer` -> Perplexity Sonar |
+| `web research <brief>` | Deep research report with sources | Parallel Task API |
 | `web crawl <url>` | Crawl a site to markdown | Firecrawl v2 |
 | `web crawl <url> --map` | List discovered URLs | Firecrawl v2 |
 | `web crawl <url> --depth N` | Depth-limited crawl | Firecrawl v2 |
@@ -159,6 +160,47 @@ in the shared output path. `--max-snippet <chars>` raises or lowers that budget 
 web search "rust clap derive tutorial" -n 3 --max-snippet 0
 ```
 
+### Research
+
+`web research` runs a deep research brief on Parallel's Task API and prints a
+markdown report with inline citations and its own reference list. A `## Sources`
+section follows with the cited URLs the report does not already carry, once each.
+The brief comes from the argument, `--file <path>`, or piped stdin; Parallel
+advises keeping it under 15,000 characters.
+
+```bash
+web research "Which short-throw 4K projectors under 2500 EUR are sold in Germany in late 2026?"
+web research --file brief.md --processor ultra
+```
+
+A run takes minutes. The command creates the run, prints its ID on stderr, and
+blocks on Parallel's result endpoint, reporting the run's status on stderr every
+three minutes until the report arrives (it gives up after three hours). Only the
+report goes to stdout, and a report over `saveThreshold` chars is saved under
+`$TMPDIR/web-cli/` like a long fetch.
+
+For a background run, `--no-wait` prints the run ID and exits, and
+`--result <run_id>` waits for that run and prints its report; fetching a result
+again costs nothing, so an interrupted wait resumes the same way. `--json` prints
+Parallel's raw result object (with `--no-wait`, the run object).
+
+`--processor` picks the depth, billed per completed run (failed runs are free):
+
+| Processor | USD per run | Typical time |
+| --------- | ----------- | ------------ |
+| `lite` | 0.005 | 10 s - 2 min |
+| `base` | 0.01 | 15 s - 3 min |
+| `core` | 0.025 | 1 - 5 min |
+| `core2x` | 0.05 | 1 - 10 min |
+| `pro` (default) | 0.10 | 2 - 10 min |
+| `ultra` | 0.30 | 3 - 25 min |
+| `ultra2x` / `ultra4x` / `ultra8x` | 0.60 / 1.20 / 2.40 | 5 min - 2 h |
+
+Prices are from <https://docs.parallel.ai/getting-started/pricing>. `pro` is the
+default because Parallel's deep research guide names the `pro` and `ultra` families
+as the ones tuned for it, and `pro` is the cheaper of the two. `lite` and `base` suit
+a quick factual brief.
+
 ### Crawl
 
 Every crawl mode runs on Firecrawl v2 against a free tier of roughly 1000 credits a
@@ -195,8 +237,9 @@ the file values.
 
 `fetch` works with no key at all on Jina's keyless path, and `parallelApiKey` puts
 Parallel in front of it. `search` needs `parallelApiKey`, `braveApiKey` or
-`exaApiKey`, `crawl` needs `firecrawlApiKey`, and `answer` needs `exaApiKey` or
-`perplexityApiKey`. The Parallel key comes from <https://platform.parallel.ai>.
+`exaApiKey`, `crawl` needs `firecrawlApiKey`, `answer` needs `exaApiKey` or
+`perplexityApiKey`, and `research` needs `parallelApiKey`. The Parallel key comes
+from <https://platform.parallel.ai>.
 
 ## Design notes
 
