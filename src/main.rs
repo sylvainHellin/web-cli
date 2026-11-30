@@ -25,10 +25,15 @@ struct Cli {
 #[derive(Subcommand)]
 enum Commands {
     /// Fetch a URL and return clean, LLM-ready markdown
-    /// (Jina Reader -> Exa contents -> raw fetch)
+    /// (Parallel extract -> Jina Reader -> Exa contents -> raw fetch)
     Fetch {
         /// URL to fetch
         url: String,
+
+        /// Return only the excerpts relevant to this goal instead of the whole
+        /// page (Parallel only; the fallbacks return the whole page)
+        #[arg(long)]
+        objective: Option<String>,
 
         /// Return the raw body without provider cleaning; binary bodies (PDF, Office,
         /// images) are saved to a file and the path printed
@@ -111,7 +116,11 @@ fn main() {
     let json = cli.json;
 
     let result = match cli.command {
-        Commands::Fetch { url, raw } => commands::fetch::run(&url, raw, json),
+        Commands::Fetch {
+            url,
+            objective,
+            raw,
+        } => commands::fetch::run(&url, raw, objective.as_deref(), json),
         Commands::Search {
             query,
             objective,

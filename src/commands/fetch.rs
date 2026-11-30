@@ -9,15 +9,18 @@ use crate::output;
 
 /// Fetch a URL and return clean markdown.
 ///
-/// Chain: Jina Reader -> Exa /contents -> raw HTTP GET.
-/// `fetchBackbone` picks the head of the chain ("jina" or "exa"); the rest of
-/// the order is fixed. A raw GET that answers non-2xx fails the command: a 404
+/// Chain: Parallel /extract (when `parallelApiKey` is set) -> Jina Reader ->
+/// Exa /contents -> raw HTTP GET.
+/// `fetchBackbone` picks which of Jina and Exa comes first ("jina" or "exa").
+/// `objective` makes Parallel return only the excerpts relevant to it; the
+/// rest of the chain ignores it and returns the whole page.
+/// A raw GET that answers non-2xx fails the command: a 404
 /// reported as page content is worse than no answer at all.
 /// Exa's text carries no links, so an Exa answer gets the page's anchors
 /// appended from a raw GET.
 /// A URL with a client-side route after `#` gets a warning first: every
 /// provider fetches the app's base page, not the route.
-pub fn run(url: &str, raw: bool, json: bool) -> Result<()> {
+pub fn run(url: &str, raw: bool, objective: Option<&str>, json: bool) -> Result<()> {
     let cfg = Config::load()?;
 
     if content::hash_route(url) {
@@ -32,17 +35,20 @@ pub fn run(url: &str, raw: bool, json: bool) -> Result<()> {
         return emit(url, &body, "raw", json, cfg.defaults.save_threshold);
     }
 
-    let order: [&str; 2] = match cfg.defaults.fetch_backbone.as_str() {
-        "exa" => ["exa", "jina"],
-        "jina" => ["jina", "exa"],
-        other => {
-            eprintln!("[web fetch] Unknown fetchBackbone '{other}', using jina.");
-            ["jina", "exa"]
-        }
-    };
+    let backbone = cfg.defaults.fetch_backbone.as_str();
+    if !matches!(backbone, "jina" | "exa") {
+        eprintln!("[web fetch] Unknown fetchBackbone '{backbone}', using jina.");
+    }
+    if objective.is_some() && cfg.parallel_api_key.is_none() {
+        eprintln!("[web fetch] --objective needs parallelApiKey; returning the whole page.");
+    }
 
-    for provider in order {
+    for provider in fetch_order(backbone, cfg.parallel_api_key.is_some()) {
         let attempt = match provider {
+            "parallel" => match cfg.parallel_api_key.as_deref() {
+                Some(key) => parallel_extract(url, objective, key),
+                None => continue,
+            },
             "jina" => {
                 if cfg.jina_api_key.is_none() {
                     eprintln!(
@@ -270,4 +276,216 @@ fn raw_fetch(url: &str) -> Result<(Body, String)> {
     }
     let bytes = content::read_capped(resp, content::MAX_BODY_BYTES)?;
     Ok((content::classify(content_type.as_deref(), bytes), final_url))
+}
+
+/// Provider order: Parallel first when its key is set, then the
+/// `fetchBackbone` order of Jina and Exa (an unknown backbone counts as jina).
+fn fetch_order(backbone: &str, parallel: bool) -> Vec<&'static str> {
+    let mut order = if parallel { vec!["parallel"] } else { Vec::new() };
+    match backbone {
+        "exa" => order.extend(["exa", "jina"]),
+        _ => order.extend(["jina", "exa"]),
+    }
+    order
+}
+
+/// Parallel /v1/extract: POST with the URL, 1 USD per 1000 URLs. Without an
+/// objective it returns the full page as markdown plus the page's links; with
+/// one, only the excerpts relevant to it.
+fn parallel_extract(url: &str, objective: Option<&str>, api_key: &str) -> Result<String> {
+    let client = http::client(60)?;
+    let resp = client
+        .post("https://api.parallel.ai/v1/extract")
+        .header("x-api-key", api_key)
+        .json(&parallel_extract_payload(url, objective))
+        .send()
+        .context("Parallel request failed")?;
+    let status = resp.status();
+    let body: serde_json::Value = resp.json().context("Failed to parse Parallel response")?;
+    if !status.is_success() {
+        bail!("Parallel returned status {status}: {body}");
+    }
+    parse_parallel_extract(&body, objective.is_some())
+}
+
+/// Parallel /v1/extract request body. `full_content` and `fetch_policy` must
+/// sit inside `advanced_settings`: at the top level they are a 422.
+/// `max_age_seconds: 600` (the minimum) reads the live page unless the cached
+/// copy is under 10 minutes old, for the same reason Jina's cache is bypassed:
+/// an agent checking its own edit needs the current text.
+fn parallel_extract_payload(url: &str, objective: Option<&str>) -> serde_json::Value {
+    let mut body = json!({
+        "urls": [url],
+        "advanced_settings": { "fetch_policy": { "max_age_seconds": 600 } },
+    });
+    match objective {
+        Some(o) => body["objective"] = json!(o),
+        None => {
+            body["advanced_settings"]["full_content"] = json!(true);
+            body["advanced_settings"]["links"] = json!(true);
+        }
+    }
+    body
+}
+
+/// Parallel /v1/extract response to markdown: the title, then the full page
+/// (with the links its text does not already carry) or, for an objective, the
+/// excerpts. A page Parallel could not read is an error; a page with no
+/// content is empty, so the chain moves on.
+/// Response: { results: [ { title, excerpts, full_content, links } ], errors: [ { error_type, http_status_code } ] }
+fn parse_parallel_extract(body: &serde_json::Value, objective: bool) -> Result<String> {
+    let Some(r) = body["results"].get(0) else {
+        let e = &body["errors"][0];
+        bail!(
+            "Parallel could not extract the page: {} (HTTP {})",
+            e["error_type"].as_str().unwrap_or("no result"),
+            e["http_status_code"]
+        );
+    };
+    let text = if objective {
+        let excerpts: Vec<&str> = r["excerpts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.as_str())
+            .collect();
+        excerpts.join("\n\n")
+    } else {
+        let full = r["full_content"].as_str().unwrap_or("").to_string();
+        let missing: Vec<(String, String)> = r["links"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|l| l.as_str())
+            .filter(|l| !full.contains(l))
+            .map(|l| (String::new(), l.to_string()))
+            .collect();
+        if full.trim().is_empty() {
+            full
+        } else {
+            full + &links::links_section(&missing)
+        }
+    };
+    if text.trim().is_empty() {
+        return Ok(String::new());
+    }
+    match r["title"].as_str() {
+        Some(title) if !title.is_empty() => Ok(format!("# {title}\n\n{text}")),
+        _ => Ok(text),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn order_without_parallel_key_is_unchanged() {
+        assert_eq!(fetch_order("jina", false), ["jina", "exa"]);
+        assert_eq!(fetch_order("exa", false), ["exa", "jina"]);
+        assert_eq!(fetch_order("bogus", false), ["jina", "exa"]);
+    }
+
+    #[test]
+    fn order_with_parallel_key_puts_parallel_first() {
+        assert_eq!(fetch_order("jina", true), ["parallel", "jina", "exa"]);
+        assert_eq!(fetch_order("exa", true), ["parallel", "exa", "jina"]);
+    }
+
+    #[test]
+    fn full_page_payload_asks_for_full_content_links_and_a_live_read() {
+        assert_eq!(
+            parallel_extract_payload("https://example.com/a", None),
+            json!({
+                "urls": ["https://example.com/a"],
+                "advanced_settings": {
+                    "full_content": true,
+                    "links": true,
+                    "fetch_policy": { "max_age_seconds": 600 },
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn objective_payload_asks_for_excerpts_only() {
+        assert_eq!(
+            parallel_extract_payload("https://example.com/a", Some("Find the deadline")),
+            json!({
+                "urls": ["https://example.com/a"],
+                "objective": "Find the deadline",
+                "advanced_settings": {
+                    "fetch_policy": { "max_age_seconds": 600 },
+                },
+            })
+        );
+    }
+
+    /// Shape from the /v1/extract OpenAPI example (docs.parallel.ai).
+    fn extract_fixture() -> serde_json::Value {
+        json!({
+            "extract_id": "extract_8a911eb27c7a4afaa20d0d9dc98d07c0",
+            "results": [{
+                "url": "https://www.example.com",
+                "title": "Example Title",
+                "publish_date": null,
+                "excerpts": ["First excerpt.", "Second excerpt."],
+                "full_content": "Body text with [about](https://www.example.com/about).",
+                "acquired_at": "2026-11-30T00:00:00Z",
+                "links": [
+                    "https://www.example.com/about",
+                    "https://www.example.com/form.xlsx"
+                ]
+            }],
+            "errors": [],
+            "warnings": null,
+            "usage": [{"name": "sku_extract_excerpts", "count": 1}],
+            "session_id": "session_8a911eb27c7a4afaa20d0d9dc98d07c0"
+        })
+    }
+
+    #[test]
+    fn full_content_gets_title_and_only_the_links_it_lacks() {
+        let md = parse_parallel_extract(&extract_fixture(), false).unwrap();
+        assert!(
+            md.starts_with("# Example Title\n\nBody text with [about](https://www.example.com/about)."),
+            "{md}"
+        );
+        assert!(md.contains("## Links on the page"), "{md}");
+        assert!(md.contains("- <https://www.example.com/form.xlsx>"), "{md}");
+        assert!(!md.contains("- <https://www.example.com/about>"), "{md}");
+    }
+
+    #[test]
+    fn objective_returns_the_excerpts() {
+        let md = parse_parallel_extract(&extract_fixture(), true).unwrap();
+        assert_eq!(md, "# Example Title\n\nFirst excerpt.\n\nSecond excerpt.");
+    }
+
+    #[test]
+    fn empty_content_is_empty_so_the_chain_moves_on() {
+        let mut body = extract_fixture();
+        body["results"][0]["full_content"] = json!(null);
+        assert_eq!(parse_parallel_extract(&body, false).unwrap(), "");
+        body["results"][0]["excerpts"] = json!([]);
+        assert_eq!(parse_parallel_extract(&body, true).unwrap(), "");
+    }
+
+    #[test]
+    fn extract_error_is_an_error() {
+        let body = json!({
+            "extract_id": "extract_8a911eb27c7a4afaa20d0d9dc98d07c0",
+            "results": [],
+            "errors": [{
+                "url": "https://www.example.com",
+                "error_type": "fetch_error",
+                "http_status_code": 500,
+                "content": "Error fetching content from https://www.example.com"
+            }],
+            "session_id": "session_8a911eb27c7a4afaa20d0d9dc98d07c0"
+        });
+        let err = parse_parallel_extract(&body, false).unwrap_err().to_string();
+        assert!(err.contains("fetch_error"), "{err}");
+        assert!(err.contains("500"), "{err}");
+    }
 }
